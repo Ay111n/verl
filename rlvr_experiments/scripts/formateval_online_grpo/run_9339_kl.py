@@ -32,6 +32,19 @@ RUN = PROJECT / "runs" / NAME
 OUT = ROOT / "finetuning/model/rl" / NAME
 
 
+def prompt_view(row, tok, request, cfg):
+    options = dict(zip("ABCD", row["choices"], strict=True))
+    content = "\n\n".join((row["question"].strip(), "\n".join(
+        f"{label}. {text.strip()}" for label, text in options.items()), request))
+    prompt = tok.apply_chat_template([dict(role="user", content=content)], tokenize=False,
+                                     add_generation_prompt=True, enable_thinking=True)
+    tokens = tok(prompt, add_special_tokens=False)["input_ids"]
+    assert len(tokens) + cfg["max_new_tokens"] <= cfg["max_model_len"]
+    return dict(id=row["id"], domain="knowledge", options_bo=options, prompt=prompt,
+                        prompt_token_ids=tokens, canonical_answer="ABCD"[row["answer"]],
+                        source=row["source_dataset"], subject=row["source_subject"])
+
+
 def preflight(cfg):
     from difficulty8_generation import ANSWER_REQUEST, PROMPT_PROTOCOL
     from transformers import AutoTokenizer
@@ -56,16 +69,7 @@ def preflight(cfg):
         row = json.loads(line)
         uid = row["id"]
         assert uid not in prompts and row["answer"] in range(4)
-        options = dict(zip("ABCD", row["choices"], strict=True))
-        content = "\n\n".join((row["question"].strip(), "\n".join(
-            f"{label}. {text.strip()}" for label, text in options.items()), ANSWER_REQUEST["bo"]))
-        prompt = tok.apply_chat_template([dict(role="user", content=content)], tokenize=False,
-                                         add_generation_prompt=True, enable_thinking=True)
-        tokens = tok(prompt, add_special_tokens=False)["input_ids"]
-        assert len(tokens) + cfg["max_new_tokens"] <= cfg["max_model_len"]
-        prompts[uid] = dict(id=uid, domain="knowledge", options_bo=options, prompt=prompt,
-                            prompt_token_ids=tokens, canonical_answer="ABCD"[row["answer"]],
-                            source=row["source_dataset"], subject=row["source_subject"])
+        prompts[uid] = prompt_view(row, tok, ANSWER_REQUEST["bo"], cfg)
     assert len(prompts) == cfg["training_questions"] == 512
     assert text_sha("\n".join(prompts) + "\n") == cfg["id_order_sha256"]
     assert Counter(p["source"] for p in prompts.values()) == mf["source_counts"]
@@ -83,7 +87,7 @@ def preflight(cfg):
          packages={k:importlib.metadata.version(k) for k in ("torch", "vllm", "transformers", "peft")}))
 
 
-def update(model, optimizer, params, cfg, state, ids, pred, data, times):
+def update(model, optimizer, params, cfg, state, ids, pred, data, times, *, shape=None, auxiliary=None):
     import torch
     started = time.monotonic()
     size = cfg["rollouts_per_question"]
@@ -103,8 +107,11 @@ def update(model, optimizer, params, cfg, state, ids, pred, data, times):
             judgments.append(dict(rep=j, seed=p["seed"], selected=v["extracted_answer"], gold=row["canonical_answer"],
                                   status=v["parse_status"], method=v["choice_method"], finish_reason=p["finish_reason"]))
         adv = advantages(rewards, size)
+        group_info = {}
+        if shape is not None:
+            adv, group_info = shape(rewards, responses, adv)
         hist[sum(rewards)] += 1
-        groups.append(dict(id=uid, rewards=rewards, advantages=adv, judgments=judgments))
+        groups.append(dict(id=uid, rewards=rewards, advantages=adv, judgments=judgments, **group_info))
         items.extend(zip(responses, adv, strict=True))
     optimizer.zero_grad(set_to_none=True)
     mae, pg_mean, kl_mean = 0., 0., 0.
@@ -131,6 +138,7 @@ def update(model, optimizer, params, cfg, state, ids, pred, data, times):
         pg_mean += float(pg.detach()) / denom
         kl_mean += float(kl.detach()) / denom
         del values, raw, lp, reference, delta, kl, pg, loss
+    extra = auxiliary(model, params, cfg, groups, data) if auxiliary is not None else {}
     stats = finish_update(optimizer, params, cfg, state["policy"])
     return dict(kind="online", groups=groups, question_count=len(ids), online_responses=denom,
                 group_histogram=[hist[k] for k in range(size+1)], correct_responses=sum(k*v for k,v in hist.items()),
@@ -138,7 +146,7 @@ def update(model, optimizer, params, cfg, state, ids, pred, data, times):
                 output_tokens=sum(len(p["response_token_ids"]) for p in pred),
                 grpo_loss=pg_mean, sampled_kl=kl_mean, kl_coef=cfg["kl_coef"], raw_logprob_mae_max=mae,
                 update_seconds=time.monotonic()-started, peak_reserved_bytes=torch.cuda.max_memory_reserved(),
-                **stats, **times)
+                **extra, **stats, **times)
 
 
 def recovery_points(out):
@@ -161,16 +169,17 @@ def sampling_lane(session, index):
     return RUN / "rpc_workers" / session / f"worker{index}"
 
 
-def train(cfg, actor_gpu, session):
+def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
+          config_file=CONFIG, sampler_count=2, update_batch=update):
     import torch
     assert os.environ["CUDA_VISIBLE_DEVICES"] == str(actor_gpu)
     free, total = torch.cuda.mem_get_info()
     cap = free - 3072 * 1024**2
     assert cap >= 24000 * 1024**2, f"GPU {actor_gpu} free memory changed: {free/1024**2:.0f} MiB"
     torch.cuda.set_per_process_memory_fraction(cap / total)
-    pre = read(RUN / "preflight.json")
-    assert sha(CONFIG) == pre["config_sha256"] and sha(RUN/"training_prompts.json") == pre["prompts_sha256"]
-    data = read(RUN / "training_prompts.json")
+    pre = read(run_dir / "preflight.json")
+    assert sha(config_file) == pre["config_sha256"] and sha(run_dir/"training_prompts.json") == pre["prompts_sha256"]
+    data = read(run_dir / "training_prompts.json")
     first = list(data)
     second = first.copy()
     random.Random(cfg["order_seed"] + 1).shuffle(second)
@@ -181,10 +190,10 @@ def train(cfg, actor_gpu, session):
     assert len(batches) == 64 and all(len(batch) == 16 for batch in batches)
     cadence, keep = cfg["checkpoint_every_updates"], cfg["checkpoints_to_keep"]
     assert cadence > 0 and keep > 0 and len(batches) % cadence == 0
-    save(RUN/"training_plan.json", dict(ordered_batches=batches, train_sha256=cfg["train_sha256"]))
-    OUT.mkdir(parents=True, exist_ok=True)
-    base = ROOT/cfg["model_path"]
-    existing = recovery_points(OUT)
+    save(run_dir/"training_plan.json", dict(ordered_batches=batches, train_sha256=cfg["train_sha256"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = root/cfg["model_path"]
+    existing = recovery_points(out_dir)
     recovery = existing[-1] if existing else None
     model = load_model(str(base), cfg["initial_seed"], adapter=str(recovery) if recovery else None, trainable_adapter=bool(recovery),
                        lora_rank=cfg["lora_rank"], lora_alpha=cfg["lora_alpha"])
@@ -196,57 +205,58 @@ def train(cfg, actor_gpu, session):
     if recovery:
         state, digest = restore(recovery, model, opt, cfg)
         assert state["tx"] == state["cursor"] and state["tx"] % cadence == 0
-        if not (RUN/"steps"/f"{recovery.name}.json").exists():
-            save(RUN/"steps"/f"{recovery.name}.json", read(recovery/"event.json"))
+        if not (run_dir/"steps"/f"{recovery.name}.json").exists():
+            save(run_dir/"steps"/f"{recovery.name}.json", read(recovery/"event.json"))
         last = recovery
     else:
         state = dict(tx=0, cursor=0, policy=0, online=0, nll=0, pending=[], due=[])
-        last, digest = publish_rollout_adapter(model, OUT)
-        save(RUN/"initialization.json", dict(base_step=9339, training_updates=0, seed=cfg["initial_seed"],
+        last, digest = publish_rollout_adapter(model, out_dir)
+        save(run_dir/"initialization.json", dict(base_step=9339, training_updates=0, seed=cfg["initial_seed"],
             initial_lora_sha256=adapter_hash(model), sampler_adapter_sha256=digest,
             parameters=sum(p.numel() for p in params), actor_gpu=actor_gpu, actor_mem_cap=cap))
-    for event_file in (RUN/"steps").glob("checkpoint-[0-9][0-9][0-9][0-9].json"):
+    for event_file in (run_dir/"steps").glob("checkpoint-[0-9][0-9][0-9][0-9].json"):
         if int(event_file.stem.removeprefix("checkpoint-")) > state["cursor"]:
             event_file.unlink()
-    save(RUN/"progress.json", dict(updates=state["cursor"], recovery=str(recovery) if recovery else None,
+    save(run_dir/"progress.json", dict(updates=state["cursor"], recovery=str(recovery) if recovery else None,
          adapter_sha256=digest, actor_gpu=actor_gpu, sampling_session=session))
-    lanes = [sampling_lane(session, i) for i in range(2)]
+    lanes = [run_dir / "rpc_workers" / session / f"worker{i}" for i in range(sampler_count)]
     while state["cursor"] < len(batches):
         cursor = state["cursor"]
         tag = f"b{cursor+1:03d}-v{state['policy']:03d}-{digest[:16]}"
         p, timing = generate(batches[cursor],data,cfg,lanes,tag,last,digest,cursor+1,"formal")
-        event = update(model,opt,params,cfg,state,batches[cursor],p,data,timing)
+        event = update_batch(model,opt,params,cfg,state,batches[cursor],p,data,timing)
         assert event["grad_norm"] > 0
         del p
         for key in ("cursor","tx","policy","online"):
             state[key] += 1
+        state["nll"] += int(event.get("nll_questions", 0) > 0)
         event.update(epoch=cursor//32+1, batch=cursor+1, input_adapter_sha256=digest, sampling_session=session)
         if state["tx"] % cadence == 0:
-            last, digest, _ = commit(OUT, RUN, model, opt, state, event, cfg, base)
+            last, digest, _ = commit(out_dir, run_dir, model, opt, state, event, cfg, base)
             recovery = last
-            for outdated in recovery_points(OUT)[:-keep]:
+            for outdated in recovery_points(out_dir)[:-keep]:
                 shutil.rmtree(outdated)
         else:
-            last, digest = publish_rollout_adapter(model, OUT)
-            save(RUN/"steps"/f'checkpoint-{state["tx"]:04d}.json',
+            last, digest = publish_rollout_adapter(model, out_dir)
+            save(run_dir/"steps"/f'checkpoint-{state["tx"]:04d}.json',
                  dict(event, tx=state["tx"], policy_version=state["policy"], output_adapter_sha256=digest))
         assert digest != event["input_adapter_sha256"]
-        save(RUN/"progress.json", dict(updates=state["cursor"], recovery=str(recovery) if recovery else None,
+        save(run_dir/"progress.json", dict(updates=state["cursor"], recovery=str(recovery) if recovery else None,
              adapter_sha256=digest, actor_gpu=actor_gpu, sampling_session=session))
         print(f"Batch {cursor+1}/64: {event['group_histogram']}, KL={event['sampled_kl']:.7g}, "
               f"peak_reserved={event['peak_reserved_bytes']/1024**3:.2f} GiB", flush=True)
     assert recovery == last and last.name == "checkpoint-0064"
     sync(lanes, f"final-{digest[:16]}", last, digest)
-    working_adapter = OUT / "rollout_adapter"
+    working_adapter = out_dir / "rollout_adapter"
     if working_adapter.exists():
         shutil.rmtree(working_adapter)
-    events = [read(RUN/"steps"/f"checkpoint-{i:04d}.json") for i in range(1,65)]
+    events = [read(run_dir/"steps"/f"checkpoint-{i:04d}.json") for i in range(1,65)]
     assert [g["id"] for e in events for g in e["groups"]] == first + second
     assert sum(e["online_responses"] for e in events) == 8192
     assert len({(g["id"], j["seed"]) for e in events for g in e["groups"] for j in g["judgments"]}) == 8192
-    save(RUN/"complete.json",dict(state,epochs=2,batches=64,question_visits=1024,online_responses=8192,
+    save(run_dir/"complete.json",dict(state,epochs=2,batches=64,question_visits=1024,online_responses=8192,
          train_sha256=cfg["train_sha256"],adapter=str(last),adapter_sha256=digest,
-         checkpoint_every_updates=cadence, retained_checkpoints=[p.name for p in recovery_points(OUT)],
+         checkpoint_every_updates=cadence, retained_checkpoints=[p.name for p in recovery_points(out_dir)],
          output_tokens=sum(e["output_tokens"] for e in events),truncated=sum(e["truncated"] for e in events)))
 
 
