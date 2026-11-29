@@ -39,7 +39,8 @@ def gpu_assignment(requested):
         allowed = set(visible.split(","))
         if any(i not in allowed and uuid not in allowed for i,uuid,_ in cards):
             raise ValueError("Requested GPU is outside CUDA_VISIBLE_DEVICES")
-    return [c[1] for c in cards]
+    # vLLM 0.19 maps each CUDA_VISIBLE_DEVICES entry to an integer.
+    return [index for index, _, _ in cards]
 
 
 def pipeline(base, gpu_keys):
