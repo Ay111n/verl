@@ -87,36 +87,29 @@ def preflight(cfg):
          packages={k:importlib.metadata.version(k) for k in ("torch", "vllm", "transformers", "peft")}))
 
 
-def update(model, optimizer, params, cfg, state, ids, pred, data, times, *, shape=None, auxiliary=None):
-    import torch
-    started = time.monotonic()
+def score_group(cfg, uid, row, responses, shape):
     size = cfg["rollouts_per_question"]
-    groups, items = [], []
-    hist = Counter()
-    for i, uid in enumerate(ids):
-        row = data[uid]
-        responses = pred[i*size:(i+1)*size]
-        assert len(responses) == size
-        rewards, judgments = [], []
-        for j, p in enumerate(responses):
-            assert p["id"] == uid and p["rollout_index"] == j
-            v = verify_answer(row, prompt=row["prompt"], completion=p["completion"], finish_reason=p["finish_reason"],
-                              output_tokens=len(p["response_token_ids"]), max_new_tokens=cfg["max_new_tokens"])
-            assert v["verifier_version"] == cfg["verifier_version"]
-            rewards.append(student_reward(v))
-            judgments.append(dict(rep=j, seed=p["seed"], selected=v["extracted_answer"], gold=row["canonical_answer"],
-                                  status=v["parse_status"], method=v["choice_method"], finish_reason=p["finish_reason"]))
-        adv = advantages(rewards, size)
-        group_info = {}
-        if shape is not None:
-            adv, group_info = shape(rewards, responses, adv)
-        hist[sum(rewards)] += 1
-        groups.append(dict(id=uid, rewards=rewards, advantages=adv, judgments=judgments, **group_info))
-        items.extend(zip(responses, adv, strict=True))
-    optimizer.zero_grad(set_to_none=True)
+    assert len(responses) == size
+    rewards, judgments = [], []
+    for j, p in enumerate(responses):
+        assert p["id"] == uid and p["rollout_index"] == j
+        v = verify_answer(row, prompt=row["prompt"], completion=p["completion"], finish_reason=p["finish_reason"],
+                          output_tokens=len(p["response_token_ids"]), max_new_tokens=cfg["max_new_tokens"])
+        assert v["verifier_version"] == cfg["verifier_version"]
+        rewards.append(student_reward(v))
+        judgments.append(dict(rep=j, seed=p["seed"], selected=v["extracted_answer"], gold=row["canonical_answer"],
+                              status=v["parse_status"], method=v["choice_method"], finish_reason=p["finish_reason"]))
+    adv = advantages(rewards, size)
+    group_info = {}
+    if shape is not None:
+        adv, group_info = shape(rewards, responses, adv)
+    group = dict(id=uid, rewards=rewards, advantages=adv, judgments=judgments, **group_info)
+    return group, list(zip(responses, adv, strict=True))
+
+
+def backward_rollouts(model, cfg, items, denom):
+    import torch
     mae, pg_mean, kl_mean = 0., 0., 0.
-    denom = len(items)
-    assert denom == len(ids)*size
     for p, adv in sorted(items, key=lambda item:len(item[0]["response_token_ids"])):
         args = ([p["prompt_token_ids"]], [p["response_token_ids"]], cfg["head_chunk"], cfg["likelihood_temperature"])
         model.eval()
@@ -138,15 +131,64 @@ def update(model, optimizer, params, cfg, state, ids, pred, data, times, *, shap
         pg_mean += float(pg.detach()) / denom
         kl_mean += float(kl.detach()) / denom
         del values, raw, lp, reference, delta, kl, pg, loss
+    return mae, pg_mean, kl_mean
+
+
+def update(model, optimizer, params, cfg, state, ids, pred, data, times, *, shape=None, auxiliary=None, streamed=False):
+    import torch
+    started = time.monotonic()
+    size = cfg["rollouts_per_question"]
+    denom = len(ids)*size
+    expected = set(ids)
+    assert len(expected) == len(ids)
+    if streamed:
+        incoming = pred
+    else:
+        assert len(pred) == denom
+        incoming = ((uid, pred[i*size:(i+1)*size]) for i,uid in enumerate(ids))
+    optimizer.zero_grad(set_to_none=True)
+    reviewed, pending, intervals = {}, [], []
+    hist = Counter()
+    truncated = output_tokens = 0
+    mae = pg_mean = kl_mean = 0.
+    for uid,responses in incoming:
+        begin = time.monotonic()
+        assert uid in expected and uid not in reviewed
+        group, items = score_group(cfg, uid, data[uid], responses, shape)
+        reviewed[uid] = group
+        hist[sum(group["rewards"])] += 1
+        truncated += sum(p["finish_reason"]=="length" for p in responses)
+        output_tokens += sum(len(p["response_token_ids"]) for p in responses)
+        if streamed:
+            err,pg,kl = backward_rollouts(model,cfg,items,denom)
+            mae = max(mae, err)
+            pg_mean += pg
+            kl_mean += kl
+        else:
+            pending.extend(items)
+        intervals.append((begin,time.monotonic()))
+    assert set(reviewed) == expected
+    # Keep canonical question order for NLL and for the batch audit.
+    groups = [reviewed[uid] for uid in ids]
+    tail = time.monotonic()
+    if pending:
+        mae,pg_mean,kl_mean = backward_rollouts(model,cfg,pending,denom)
     extra = auxiliary(model, params, cfg, groups, data) if auxiliary is not None else {}
     stats = finish_update(optimizer, params, cfg, state["policy"])
+    end = time.monotonic()
+    active = sum(b-a for a,b in intervals) + end-tail
+    perf = {}
+    if streamed:
+        gen_start, gen_end = times["generation_window_monotonic"]
+        overlap = sum(max(0., min(b,gen_end)-max(a,gen_start)) for a,b in intervals)
+        perf = dict(generation_update_wall_seconds=end-started, overlap_seconds=overlap,
+                    first_group_delay_seconds=intervals[0][0]-started, actor_compute_seconds=active)
     return dict(kind="online", groups=groups, question_count=len(ids), online_responses=denom,
                 group_histogram=[hist[k] for k in range(size+1)], correct_responses=sum(k*v for k,v in hist.items()),
-                truncated=sum(p["finish_reason"] == "length" for p in pred),
-                output_tokens=sum(len(p["response_token_ids"]) for p in pred),
+                truncated=truncated, output_tokens=output_tokens,
                 grpo_loss=pg_mean, sampled_kl=kl_mean, kl_coef=cfg["kl_coef"], raw_logprob_mae_max=mae,
-                update_seconds=time.monotonic()-started, peak_reserved_bytes=torch.cuda.max_memory_reserved(),
-                **extra, **stats, **times)
+                update_seconds=active if streamed else end-started, peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                **extra, **stats, **times, **perf)
 
 
 def recovery_points(out):
@@ -170,7 +212,7 @@ def sampling_lane(session, index):
 
 
 def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
-          config_file=CONFIG, sampler_count=2, update_batch=update):
+          config_file=CONFIG, sampler_count=2, update_batch=update, generate_batch=generate):
     import torch
     assert os.environ["CUDA_VISIBLE_DEVICES"] == str(actor_gpu)
     free, total = torch.cuda.mem_get_info()
@@ -223,7 +265,7 @@ def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
     while state["cursor"] < len(batches):
         cursor = state["cursor"]
         tag = f"b{cursor+1:03d}-v{state['policy']:03d}-{digest[:16]}"
-        p, timing = generate(batches[cursor],data,cfg,lanes,tag,last,digest,cursor+1,"formal")
+        p, timing = generate_batch(batches[cursor],data,cfg,lanes,tag,last,digest,cursor+1,"formal")
         event = update_batch(model,opt,params,cfg,state,batches[cursor],p,data,timing)
         assert event["grad_norm"] > 0
         del p

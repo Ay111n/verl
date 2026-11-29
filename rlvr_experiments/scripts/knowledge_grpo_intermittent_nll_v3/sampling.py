@@ -8,6 +8,16 @@ from contract import PROJECT
 from scripts.luffy_math_pilot.common import rpc
 
 
+def validate_rollout(pred, item):
+    for key in ("id", "rollout_index", "prompt_token_ids", "seed"):
+        if pred[key] != item[key]:
+            raise RuntimeError("Rollout key or prompt differs")
+    ids = pred["response_token_ids"]
+    if (pred["finish_reason"] not in ("stop", "length") or not ids or
+            len(pred["raw_logprobs"]) != len(ids)):
+        raise RuntimeError("Incomplete worker response")
+
+
 def request_lane(directory, request, mode):
     """Retry only the failed replica. Never score incomplete output as an error reward."""
     last = None
@@ -19,13 +29,7 @@ def request_lane(directory, request, mode):
                 raise RuntimeError("Worker returned another policy")
             if mode == "generate":
                 for pred, item in zip(result["records"], part["prompts"], strict=True):
-                    for key in ("id", "rollout_index", "prompt_token_ids", "seed"):
-                        if pred[key] != item[key]:
-                            raise RuntimeError("Rollout key or prompt differs")
-                    ids = pred["response_token_ids"]
-                    if (pred["finish_reason"] not in ("stop", "length") or not ids or
-                            len(pred["raw_logprobs"]) != len(ids)):
-                        raise RuntimeError("Incomplete worker response")
+                    validate_rollout(pred, item)
             return result
         except (RuntimeError, TimeoutError, ValueError) as exc:
             last = exc
@@ -47,14 +51,19 @@ def sync(workers, tag, adapter, digest):
     return time.monotonic() - before
 
 
-def generate(batch, data, cfg, workers, tag, adapter, digest, cursor, stage):
-    synced = sync(workers, tag, adapter, digest)
+def rollout_prompts(batch, data, cfg, cursor, stage):
     prompts = []
     for qid in batch:
         for rep in range(cfg.get("rollouts_per_question", 3)):
             seed_text = f'{cfg["sampling_seed"]}|{stage}|{cursor}|{qid}|{rep}'
             seed = int.from_bytes(hashlib.sha256(seed_text.encode()).digest()[:4], "big") % (2**31-1)
             prompts.append(dict(id=qid, rollout_index=rep, seed=seed, prompt_token_ids=data[qid]["prompt_token_ids"]))
+    return prompts
+
+
+def generate(batch, data, cfg, workers, tag, adapter, digest, cursor, stage):
+    synced = sync(workers, tag, adapter, digest)
+    prompts = rollout_prompts(batch, data, cfg, cursor, stage)
     before = time.monotonic()
     params = {k:cfg[k] for k in ("max_new_tokens", "temperature", "top_p", "top_k")}
     requests = [dict(request_id=f"{tag}-gen-w{i}", mode="generate", preload_adapter=True,

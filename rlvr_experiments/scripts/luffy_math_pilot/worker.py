@@ -2,6 +2,18 @@
 import argparse,json,os,time,traceback
 from pathlib import Path
 from common import save,sha,verified_adapter
+
+
+def rollout_record(row, out, raw_logprobs):
+    c=out.outputs[0];assert out.prompt_token_ids==row["prompt_token_ids"]
+    v={"id":row["id"],"rollout_index":row.get("rollout_index"),"seed":row["seed"],
+       "prompt_token_ids":out.prompt_token_ids,"response_token_ids":list(c.token_ids),
+       "completion":c.text,"finish_reason":c.finish_reason,"stop_reason":c.stop_reason}
+    if raw_logprobs:
+        v["raw_logprobs"]=[x[token].logprob for token,x in zip(c.token_ids,c.logprobs,strict=True)]
+    return v
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--model",required=True);ap.add_argument("--rpc",type=Path,required=True)
@@ -55,20 +67,17 @@ def main():
                     params.append(SamplingParams(max_tokens=budget,temperature=r["temperature"],
                         top_p=r["top_p"],top_k=r["top_k"],seed=row["seed"],skip_special_tokens=False,
                         logprobs=0 if r.get("return_logprobs",False) else None))
-                outs=llm.generate([{"prompt_token_ids":x["prompt_token_ids"]} for x in r["prompts"]],
-                    params,lora_request=lora,use_tqdm=True)
-                records=[]
-                for row,out in zip(r["prompts"],outs,strict=True):
-                    c=out.outputs[0];assert out.prompt_token_ids==row["prompt_token_ids"]
-                    v={"id":row["id"],"rollout_index":row.get("rollout_index"),"seed":row["seed"],
-                       "prompt_token_ids":out.prompt_token_ids,"response_token_ids":list(c.token_ids),
-                       "completion":c.text,"finish_reason":c.finish_reason,"stop_reason":c.stop_reason}
-                    if r.get("return_logprobs",False):
-                        v["raw_logprobs"]=[x[token].logprob for token,x in zip(c.token_ids,c.logprobs,strict=True)]
-                    records.append(v)
+                prompts=[{"prompt_token_ids":x["prompt_token_ids"]} for x in r["prompts"]]
+                if r.get("stream_group_size"):
+                    from scripts.luffy_math_pilot.stream_groups import publish_groups
+                    payload=publish_groups(llm, prompts, params, lora, r, a.rpc, digest, rollout_record)
+                else:
+                    outs=llm.generate(prompts,params,lora_request=lora,use_tqdm=True)
+                    records=[rollout_record(row, out, r.get("return_logprobs",False)) for row, out in zip(r["prompts"],outs,strict=True)]
+                    payload={"records":records}
                 save(dest,{"request_id":r["request_id"],"adapter_sha256":digest,"lora_id":active,
-                           "records":records,"elapsed_seconds":time.monotonic()-start})
-                print(json.dumps({"event":"complete","request":r["request_id"],"count":len(records),"seconds":time.monotonic()-start}),flush=True)
+                           **payload,"elapsed_seconds":time.monotonic()-start})
+                print(json.dumps({"event":"complete","request":r["request_id"],"count":len(prompts),"seconds":time.monotonic()-start}),flush=True)
             except Exception:
                 save(dest,{"request_id":r["request_id"],"error":traceback.format_exc()});raise
 if __name__=="__main__":main()

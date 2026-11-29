@@ -5,6 +5,7 @@ import torch
 
 from inputs import CONFIG, OUT, ROOT, RUN, bank_contract, read, read_prepared, sha
 from scripts.formateval_online_grpo import run_9339_kl as baseline
+from scripts.luffy_math_pilot.stream_groups import generate_online_groups
 from scripts.luffy_math_pilot.common import response_logps_batch
 
 
@@ -80,7 +81,8 @@ def train(base, actor, session):
     bank=read(RUN/"bank_selected.json")
     assert bank["contract"] == bank_contract(cfg,prep)
     cfg.update(model_path=str(base.resolve()),positive_bank_sha256=sha(RUN/"bank_selected.json"))
-    update=partial(baseline.update,
+    update=partial(baseline.update, streamed=True,
                    shape=partial(length_advantages,weight=cfg["length_coef"]),
                    auxiliary=partial(add_supervision,refs=bank["references"]))
-    baseline.train(cfg,actor,session,run_dir=RUN,out_dir=OUT,root=ROOT,config_file=CONFIG,sampler_count=1,update_batch=update)
+    baseline.train(cfg,actor,session,run_dir=RUN,out_dir=OUT,root=ROOT,config_file=CONFIG,sampler_count=1,update_batch=update,
+                   generate_batch=generate_online_groups)
