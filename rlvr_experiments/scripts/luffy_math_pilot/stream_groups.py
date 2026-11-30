@@ -1,8 +1,10 @@
 """Stream complete rollout groups between two GPUs that share one policy version."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import time
 from pathlib import Path
+from queue import Queue
 
 from scripts.luffy_knowledge_388.streaming import stream_generate
 from scripts.same_source_dpo_316.paired_dpo import save, sha
@@ -106,5 +108,47 @@ def generate_online_groups(batch, data, cfg, workers, tag, adapter, digest, curs
         begin, end = ack["generation_window_monotonic"]
         times.update(generation_window_monotonic=[begin, end], generation_seconds=end-begin,
                      worker_seconds=[ack["elapsed_seconds"]])
+
+    return ready_groups(), times
+
+
+def generate_parallel_groups(batch, data, cfg, workers, tag, adapter, digest, cursor, stage):
+    """Stream complete groups from multiple replicas before one optimizer step."""
+    if not 1 <= len(workers) <= len(batch):
+        raise ValueError("Each sampler must receive at least one question")
+    if len(workers) == 1:
+        return generate_online_groups(batch, data, cfg, workers, tag, adapter, digest, cursor, stage)
+
+    # At most one batch fits in this queue. Producers can finish if the consumer fails.
+    events = Queue()
+    times = {}
+
+    def produce(index, lane):
+        questions = batch[index::len(workers)]
+        groups, timing = generate_online_groups(questions, data, cfg, [lane], f"{tag}-lane{index}",
+                                                adapter, digest, cursor, stage)
+        for item in groups:
+            events.put(("group", item))
+        return timing
+
+    def ready_groups():
+        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+            jobs = [pool.submit(produce, i, lane) for i, lane in enumerate(workers)]
+            for job in jobs:
+                job.add_done_callback(lambda completed: events.put(("finished", completed)))
+            remaining = len(jobs)
+            while remaining:
+                kind, value = events.get()
+                if kind == "group":
+                    yield value
+                else:
+                    value.result()  # Verify every replica's final acknowledgement before opt.step().
+                    remaining -= 1
+            lane_times = [job.result() for job in jobs]
+        begin = min(t["generation_window_monotonic"][0] for t in lane_times)
+        end = max(t["generation_window_monotonic"][1] for t in lane_times)
+        times.update(sync_seconds=max(t["sync_seconds"] for t in lane_times),
+                     generation_window_monotonic=[begin, end], generation_seconds=end-begin,
+                     worker_seconds=[t["worker_seconds"][0] for t in lane_times])
 
     return ready_groups(), times

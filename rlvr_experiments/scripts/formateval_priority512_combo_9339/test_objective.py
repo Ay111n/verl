@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import torch
 
-from run import gpu_assignment
+from scripts.formateval_priority512_combo_9339.run import gpu_assignment
 from bank import choose, screen
 from contract import advantages, reference_tokens
 from inputs import CONFIG, read
@@ -14,7 +14,7 @@ from objective import add_supervision, length_advantages
 class CompositeObjectiveTest(unittest.TestCase):
     def test_vllm_devices_use_ordinals_for_uuid_and_index_requests(self):
         inventory = "0, GPU-first, NVIDIA A100-SXM4-80GB\n1, GPU-second, NVIDIA A100-SXM4-80GB\n"
-        with patch("run.subprocess.check_output", return_value=inventory), patch.dict(
+        with patch("scripts.formateval_priority512_combo_9339.run.subprocess.check_output", return_value=inventory), patch.dict(
             "os.environ", {"CUDA_VISIBLE_DEVICES": "0,1"}
         ):
             self.assertEqual(gpu_assignment(["GPU-second", "0"]), ["1", "0"])

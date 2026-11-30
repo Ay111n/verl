@@ -1,6 +1,7 @@
 """Regression checks for changing execution order without changing the policy objective."""
 import tempfile
 import time
+from threading import Barrier
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -70,6 +71,38 @@ class OverlapTest(unittest.TestCase):
                         self.assertEqual([x["rollout_index"] for x in by_uid["b"]],list(range(8)))
                         self.assertEqual(times["worker_seconds"],[.2])
                     job.result()
+
+    def test_parallel_replicas_preserve_seeds_and_propagate_ack_failures(self):
+        from sampling import rollout_prompts
+        batch = list("abcdef")
+        data = {uid: {"prompt_token_ids": [i]} for i, uid in enumerate(batch)}
+        cfg = dict(sampling_seed=17, rollouts_per_question=8)
+        expected = rollout_prompts(batch, data, cfg, 1, "formal")
+        for broken in (False, True):
+            gate = Barrier(2)
+            def lane_groups(questions, data, cfg, lanes, tag, adapter, digest, cursor, stage):
+                lane = lanes[0]
+                self.assertEqual(questions, batch[lane::2])
+                self.assertEqual((adapter, digest, cursor, stage), ("adapter", "digest", 1, "formal"))
+                gate.wait(timeout=4)
+                def emit():
+                    for uid in questions:
+                        yield uid, rollout_prompts([uid], data, cfg, cursor, stage)
+                    if broken and lane == 1:
+                        raise RuntimeError("invalid final digest")
+                return emit(), dict(sync_seconds=.1, generation_window_monotonic=[lane, 4+lane],
+                                    worker_seconds=[10+lane])
+            with patch.object(stream_groups, "generate_online_groups", side_effect=lane_groups):
+                groups, timing = stream_groups.generate_parallel_groups(batch, data, cfg, [0, 1], "b1",
+                                                                         "adapter", "digest", 1, "formal")
+                if broken:
+                    with self.assertRaisesRegex(RuntimeError, "invalid final digest"):
+                        list(groups)
+                else:
+                    by_uid = dict(groups)
+                    self.assertEqual([r for uid in batch for r in by_uid[uid]], expected)
+                    self.assertEqual(timing["worker_seconds"], [10, 11])
+                    self.assertEqual(timing["generation_window_monotonic"], [0, 5])
 
     def test_ordered_and_overlap_paths_make_one_matching_combined_update(self):
         cfg=dict(rollouts_per_question=8,verifier_version="v3",max_new_tokens=8192,likelihood_temperature=.6,

@@ -45,7 +45,7 @@ def prompt_view(row, tok, request, cfg):
                         source=row["source_dataset"], subject=row["source_subject"])
 
 
-def preflight(cfg):
+def preflight(cfg, *, config_file=CONFIG, run_dir=RUN):
     from difficulty8_generation import ANSWER_REQUEST, PROMPT_PROTOCOL
     from transformers import AutoTokenizer
     assert cfg["prompt_protocol"] == PROMPT_PROTOCOL
@@ -53,12 +53,17 @@ def preflight(cfg):
     mf = read(ds.parent / "manifest.json")
     assert sha(ds.parent / "manifest.json") == cfg["dataset_manifest_sha256"]
     assert sha(ds) == mf["train_sha256"] == cfg["train_sha256"]
-    assert mf["verification"]["protected_matches"] == 0
+    quality = mf["quality"] if "quality" in mf else mf["verification"]
+    assert quality["protected_matches"] == 0
+    assert sha(ds.parent / "ordered_ids.txt") == cfg["id_order_sha256"]
     base = ROOT / cfg["model_path"]
     published = read(base / "publication.json")["source_identity"]
     weights = read(base / "merge_manifest.json")
     assert published["step"] == 9339 and published["epoch"] == 3.0 and published["dataset_rows"] == 49800
     assert weights["adapter_files_sha256"]["adapter_model.safetensors"] == published["sha256"]["adapter_model.safetensors"]
+    if "required_merge_sha256" in cfg:
+        assert sha(base / "merge_manifest.json") == cfg["required_merge_sha256"]
+        assert published["sha256"]["adapter_model.safetensors"] == cfg["required_origin_adapter_sha256"]
     for key, digest in weights["merged_output_files_sha256"].items():
         assert sha(base / key) == digest, key
     assert ANSWER_EXTRACTION_VERSION == cfg["verifier_version"]
@@ -70,7 +75,7 @@ def preflight(cfg):
         uid = row["id"]
         assert uid not in prompts and row["answer"] in range(4)
         prompts[uid] = prompt_view(row, tok, ANSWER_REQUEST["bo"], cfg)
-    assert len(prompts) == cfg["training_questions"] == 512
+    assert len(prompts) == cfg["training_questions"]
     assert text_sha("\n".join(prompts) + "\n") == cfg["id_order_sha256"]
     assert Counter(p["source"] for p in prompts.values()) == mf["source_counts"]
     registry = read(ROOT / "benchmark/eval/scripts/multilingual_mcqa_data_registry.json")
@@ -80,8 +85,11 @@ def preflight(cfg):
         assert sha(path) == protected["sha256"]
         ids = {json.loads(line)["id"] for line in path.read_text(encoding="utf-8").splitlines()}
         assert len(ids) == expected and not ids.intersection(prompts)
-    save(RUN / "training_prompts.json", prompts)
-    save(RUN / "preflight.json", dict(config_sha256=sha(CONFIG), prompts_sha256=sha(RUN/"training_prompts.json"),
+    save(run_dir / "training_prompts.json", prompts)
+    prompt_hash = sha(run_dir / "training_prompts.json")
+    if "native_prompts_sha256" in cfg:
+        assert prompt_hash == cfg["native_prompts_sha256"], "Tibetan prompts differ from the paired experiment"
+    save(run_dir / "preflight.json", dict(config_sha256=sha(config_file), prompts_sha256=prompt_hash,
          model=cfg["model_path"], model_step=9339, model_hashes=weights["merged_output_files_sha256"],
          data_sha256=sha(ds), python=sys.executable,
          packages={k:importlib.metadata.version(k) for k in ("torch", "vllm", "transformers", "peft")}))
@@ -207,10 +215,6 @@ def publish_rollout_adapter(model, out):
     return target, digest
 
 
-def sampling_lane(session, index):
-    return RUN / "rpc_workers" / session / f"worker{index}"
-
-
 def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
           config_file=CONFIG, sampler_count=2, update_batch=update, generate_batch=generate):
     import torch
@@ -229,7 +233,10 @@ def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
     orders = (first, second)
     size = cfg["batch_size"]
     batches = [order[i:i+size] for order in orders for i in range(0, len(order), size)]
-    assert len(batches) == 64 and all(len(batch) == 16 for batch in batches)
+    assert len(first) == cfg["training_questions"] and len(orders) == cfg["epochs"]
+    assert len(first) % size == 0 and all(len(batch) == size for batch in batches)
+    batches_per_epoch = len(first) // size
+    expected_responses = len(batches) * size * cfg["rollouts_per_question"]
     cadence, keep = cfg["checkpoint_every_updates"], cfg["checkpoints_to_keep"]
     assert cadence > 0 and keep > 0 and len(batches) % cadence == 0
     save(run_dir/"training_plan.json", dict(ordered_batches=batches, train_sha256=cfg["train_sha256"]))
@@ -272,7 +279,7 @@ def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
         for key in ("cursor","tx","policy","online"):
             state[key] += 1
         state["nll"] += int(event.get("nll_questions", 0) > 0)
-        event.update(epoch=cursor//32+1, batch=cursor+1, input_adapter_sha256=digest, sampling_session=session)
+        event.update(epoch=cursor//batches_per_epoch+1, batch=cursor+1, input_adapter_sha256=digest, sampling_session=session)
         if state["tx"] % cadence == 0:
             last, digest, _ = commit(out_dir, run_dir, model, opt, state, event, cfg, base)
             recovery = last
@@ -285,18 +292,18 @@ def train(cfg, actor_gpu, session, *, run_dir=RUN, out_dir=OUT, root=ROOT,
         assert digest != event["input_adapter_sha256"]
         save(run_dir/"progress.json", dict(updates=state["cursor"], recovery=str(recovery) if recovery else None,
              adapter_sha256=digest, actor_gpu=actor_gpu, sampling_session=session))
-        print(f"Batch {cursor+1}/64: {event['group_histogram']}, KL={event['sampled_kl']:.7g}, "
+        print(f"Batch {cursor+1}/{len(batches)}: {event['group_histogram']}, KL={event['sampled_kl']:.7g}, "
               f"peak_reserved={event['peak_reserved_bytes']/1024**3:.2f} GiB", flush=True)
-    assert recovery == last and last.name == "checkpoint-0064"
+    assert recovery == last and last.name == f"checkpoint-{len(batches):04d}"
     sync(lanes, f"final-{digest[:16]}", last, digest)
     working_adapter = out_dir / "rollout_adapter"
     if working_adapter.exists():
         shutil.rmtree(working_adapter)
-    events = [read(run_dir/"steps"/f"checkpoint-{i:04d}.json") for i in range(1,65)]
+    events = [read(run_dir/"steps"/f"checkpoint-{i:04d}.json") for i in range(1,len(batches)+1)]
     assert [g["id"] for e in events for g in e["groups"]] == first + second
-    assert sum(e["online_responses"] for e in events) == 8192
-    assert len({(g["id"], j["seed"]) for e in events for g in e["groups"] for j in g["judgments"]}) == 8192
-    save(run_dir/"complete.json",dict(state,epochs=2,batches=64,question_visits=1024,online_responses=8192,
+    assert sum(e["online_responses"] for e in events) == expected_responses
+    assert len({(g["id"], j["seed"]) for e in events for g in e["groups"] for j in g["judgments"]}) == expected_responses
+    save(run_dir/"complete.json",dict(state,epochs=len(orders),batches=len(batches),question_visits=len(first)*len(orders),online_responses=expected_responses,
          train_sha256=cfg["train_sha256"],adapter=str(last),adapter_sha256=digest,
          checkpoint_every_updates=cadence, retained_checkpoints=[p.name for p in recovery_points(out_dir)],
          output_tokens=sum(e["output_tokens"] for e in events),truncated=sum(e["truncated"] for e in events)))
@@ -319,38 +326,40 @@ def devices(cfg, actor_gpu, sampling_gpus, training):
         time.sleep(20)
 
 
-def pipeline(cfg, actor_gpu, sampling_gpus):
+def pipeline(cfg, actor_gpu, sampling_gpus, *, config_file=CONFIG, train_only=False):
+    run_dir = PROJECT / "runs" / cfg["name"]
+    out_dir = ROOT / "finetuning/model/rl" / cfg["name"]
     from concurrent.futures import ThreadPoolExecutor
     from scripts.luffy_math_pilot.common import rpc
     active = []
     def stage(name, **info):
-        save(RUN/"status.json",dict(stage=name,pid=os.getpid(),unix=time.time(),**info))
+        save(run_dir/"status.json",dict(stage=name,pid=os.getpid(),unix=time.time(),**info))
     def launch(args, gpus, log, background=False):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(map(str,gpus)), CUDA_DEVICE_ORDER="PCI_BUS_ID",
                    PYTHONPATH=os.pathsep.join(map(str,(PROJECT, ROOT/"finetuning/rl/scripts", ROOT/"benchmark/eval/scripts"))),
                    VLLM_WORKER_MULTIPROC_METHOD="spawn", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
-        with (RUN/log).open("a") as f:
+        with (run_dir/log).open("a") as f:
             proc = subprocess.Popen([sys.executable,"-u",*map(str,args)],cwd=ROOT,env=env,
                                     stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
         active.append(proc)
-        save(RUN/"owned_processes.json",dict(controller=os.getpid(),pids=[p.pid for p in active if p.poll() is None]))
+        save(run_dir/"owned_processes.json",dict(controller=os.getpid(),pids=[p.pid for p in active if p.poll() is None]))
         if not background and proc.wait():
             raise RuntimeError(f"{log}: exit {proc.returncode}")
         return proc
     try:
-        if not (RUN/"preflight.json").exists():
+        if not (run_dir/"preflight.json").exists():
             stage("preflight")
-            preflight(cfg)
-        if not (RUN/"complete.json").exists():
+            preflight(cfg, config_file=config_file, run_dir=run_dir)
+        if not (run_dir/"complete.json").exists():
             stage("waiting_for_training_gpus", actor_gpu=actor_gpu, sampling_gpus=sampling_gpus, min_free_mib=27072)
             gpus = devices(cfg, actor_gpu, sampling_gpus, True)
             stage("loading_training", gpus=gpus)
-            save(RUN/"effective_training_config.json", cfg)
+            save(run_dir/"effective_training_config.json", cfg)
             session = f"attempt-{time.time_ns()}"
-            assigned = RUN/"training_gpus.json"
-            history = RUN/"training_gpu_history.json"
+            assigned = run_dir/"training_gpus.json"
+            history = run_dir/"training_gpu_history.json"
             previous = read(history) if history.exists() else [read(assigned)] if assigned.exists() else []
-            latest = RUN/"latest.json"
+            latest = run_dir/"latest.json"
             checkpoint = read(latest) if latest.exists() else None
             assignment = dict(actor=gpus[0], sampling=gpus[1:], unix=time.time(), sampling_session=session,
                               from_checkpoint=checkpoint["checkpoint"] if checkpoint else None,
@@ -359,13 +368,14 @@ def pipeline(cfg, actor_gpu, sampling_gpus):
             save(assigned, assignment)
             workers = []
             for i,gpu in enumerate(gpus[1:]):
-                lane = sampling_lane(session, i)
+                lane = run_dir / "rpc_workers" / session / f"worker{i}"
                 worker = launch([PROJECT/"scripts/luffy_math_pilot/worker.py","--model",ROOT/cfg["model_path"],
-                    "--rpc",lane,"--max-lora-rank",32],[gpu],f"worker{i}.log",True)
+                    "--rpc",lane,"--max-lora-rank",cfg["lora_rank"],
+                    "--max-num-seqs",cfg.get("sampler_max_num_seqs",16)],[gpu],f"worker{i}.log",True)
                 workers.append((worker,lane))
-            actor = launch([Path(__file__), "train", "--actor-gpu", actor_gpu, "--sampling-session", session],
+            actor = launch([Path(__file__), "train", "--config", config_file, "--actor-gpu", actor_gpu, "--sampling-session", session],
                            gpus[:1], "train.log", True)
-            stage("training",gpus=gpus,batches=64)
+            stage("training",gpus=gpus,batches=cfg["training_questions"]*cfg["epochs"]//cfg["batch_size"])
             while actor.poll() is None:
                 if any(worker.poll() is not None for worker,_ in workers):
                     raise RuntimeError("A sampling process exited")
@@ -379,13 +389,16 @@ def pipeline(cfg, actor_gpu, sampling_gpus):
                     response.result()
             for worker,_ in workers:
                 worker.wait(timeout=90)
-        final = read(RUN/"complete.json")
+        final = read(run_dir/"complete.json")
         adapter = Path(final["adapter"])
         assert sha(adapter/"adapter_model.safetensors") == final["adapter_sha256"]
-        merged = OUT/"merged"
+        if train_only:
+            stage("training_complete", updates=final["tx"], adapter=str(adapter))
+            return
+        merged = out_dir/"merged"
         if not (merged/"merge_manifest.json").exists():
             stage("merging")
-            staging = OUT/f".merge-{os.getpid()}"
+            staging = out_dir/f".merge-{os.getpid()}"
             launch([ROOT/"finetuning/scripts/model/merge_same_source_dpo_adapter.py","--base",ROOT/cfg["model_path"],
                     "--adapter",adapter,"--output",staging],[],"merge.log")
             manifest = read(staging/"merge_manifest.json")
@@ -396,18 +409,18 @@ def pipeline(cfg, actor_gpu, sampling_gpus):
             save(staging/"merge_manifest.json",manifest)
             staging.rename(merged)
         assert read(merged/"merge_manifest.json")["adapter_sha256"] == final["adapter_sha256"]
-        analysis = ROOT/"benchmark/eval/analysis"/NAME
+        analysis = ROOT/"benchmark/eval/analysis"/cfg["name"]
         if not (analysis/"candidate_result.json").exists():
             stage("waiting_for_eval_gpus", sampling_gpus=sampling_gpus)
             eval_cards = devices(cfg, actor_gpu, sampling_gpus, False)
-            save(RUN/"eval_gpu_assignment.json",dict(gpus=eval_cards,unix=time.time()))
+            save(run_dir/"eval_gpu_assignment.json",dict(gpus=eval_cards,unix=time.time()))
             stage("evaluating_666DEV",gpus=eval_cards)
             launch([ROOT/cfg["eval_entrypoint"],"--model",merged,"--arm","candidate",
-                    "--replicas",len(eval_cards),"--run-name",NAME],eval_cards,"eval.log")
+                    "--replicas",len(eval_cards),"--run-name",cfg["name"]],eval_cards,"eval.log")
         evidence = read(analysis/"candidate_result.json")
         result = Path(evidence["run_dir"])
         assert sum(1 for _ in (result/"predictions.jsonl").open("rb")) == 666
-        save(RUN/"pipeline_complete.json",dict(questions=666,run_dir=str(result),merged=str(merged),unix=time.time()))
+        save(run_dir/"pipeline_complete.json",dict(questions=666,run_dir=str(result),merged=str(merged),unix=time.time()))
         stage("complete",run_dir=str(result))
     except Exception as exc:
         stage("failed",error=str(exc))
@@ -427,27 +440,40 @@ def pipeline(cfg, actor_gpu, sampling_gpus):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("stage", choices=("preflight", "run", "train"))
+    ap.add_argument("--config", type=Path, default=CONFIG)
+    ap.add_argument("--train-only", action="store_true", help="Stop after the final training checkpoint")
     ap.add_argument("--actor-gpu", type=int, help="Physical GPU index for updates")
     ap.add_argument("--sampling-gpus", type=int, nargs=2, help="Reuse these GPUs for sampling and final evaluation")
     ap.add_argument("--sampling-session", help=argparse.SUPPRESS)
     a = ap.parse_args()
-    cfg = read(CONFIG)
+    config_file = a.config.resolve(strict=True)
+    cfg = read(config_file)
+    if config_file.stem != cfg["name"]:
+        ap.error("the configuration name must match its file stem")
+    run_dir = PROJECT / "runs" / cfg["name"]
+    out_dir = ROOT / "finetuning/model/rl" / cfg["name"]
     actor_gpu = cfg["actor_gpu"] if a.actor_gpu is None else a.actor_gpu
     sampling_gpus = a.sampling_gpus or cfg["sampling_gpus"]
     if len(set([actor_gpu, *sampling_gpus])) != 3:
         ap.error("the actor and the two sampling GPUs must be distinct")
-    RUN.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     if a.stage == "train":
         if not a.sampling_session or not a.sampling_session.removeprefix("attempt-").isdigit():
             ap.error("launch training through the run stage")
-        train(cfg, actor_gpu, a.sampling_session)
+        options = {}
+        if cfg.get("stream_complete_groups"):
+            from functools import partial
+            from scripts.luffy_math_pilot.stream_groups import generate_parallel_groups
+            options = dict(update_batch=partial(update, streamed=True), generate_batch=generate_parallel_groups)
+        train(cfg, actor_gpu, a.sampling_session, config_file=config_file, run_dir=run_dir, out_dir=out_dir,
+              sampler_count=len(sampling_gpus), **options)
     else:
-        with (RUN/"controller.lock").open("a") as lock:
+        with (run_dir/"controller.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if a.stage == "preflight":
-                preflight(cfg)
-            elif not (RUN/"pipeline_complete.json").exists():
-                pipeline(cfg, actor_gpu, sampling_gpus)
+                preflight(cfg, config_file=config_file, run_dir=run_dir)
+            elif not (run_dir/"pipeline_complete.json").exists():
+                pipeline(cfg, actor_gpu, sampling_gpus, config_file=config_file, train_only=a.train_only)
 
 
 if __name__ == "__main__":
